@@ -1,7 +1,9 @@
 package com.rsystems.privatediary
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,36 +19,57 @@ import android.widget.TextView
 import android.widget.Toast
 import com.lambdapioneer.argon2kt.Argon2Kt
 import com.lambdapioneer.argon2kt.Argon2Mode
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
 import java.util.Arrays
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * One screen: unlock, write, lock. Everything is encrypted with a key derived
- * from the passphrase with Argon2id; the only file is filesDir/diary.enc.
+ * Multi-entry encrypted diary. Three screens, all platform views:
+ * gate -> entry list -> editor. Everything lives in filesDir/diary.enc,
+ * AES-256-GCM under an Argon2id passphrase key; the plaintext is a JSON
+ * document (v2) holding every entry with its title and timestamps. A file
+ * written by the first version (a single plaintext blob) is migrated on
+ * first unlock into one titled entry.
  */
 class MainActivity : Activity() {
 
     private val rand = SecureRandom()
     private val main = Handler(Looper.getMainLooper())
-
-    private lateinit var root: LinearLayout
-    private lateinit var status: TextView
-    private lateinit var passphrase: EditText
-    private lateinit var passphrase2: EditText
-    private lateinit var diary: EditText
-    private lateinit var unlockButton: Button
-    private lateinit var lockButton: Button
+    private val argon = Argon2Kt()
+    private val entries = ArrayList<Entry>()
 
     private var key: ByteArray? = null
     private var salt: ByteArray? = null
     private var unlocked = false
     private var saveRunnable: Runnable? = null
+    private var current: Entry? = null
+
+    private var status: TextView? = null
+    private var headerMeta: TextView? = null
+    private var titleField: EditText? = null
+    private var bodyField: EditText? = null
+    private lateinit var passphrase: EditText
+    private lateinit var passphrase2: EditText
+    private lateinit var gateButton: Button
 
     private val file: File by lazy { File(filesDir, "diary.enc") }
+
+    private class Entry(
+        var title: String,
+        var body: String,
+        var created: Long,
+        var updated: Long,
+        var id: String
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,115 +77,137 @@ class MainActivity : Activity() {
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(BG))
         try {
-            buildUi()
-            refreshLockState()
+            showGate()
         } catch (t: Throwable) {
             showFullScreenError("STARTUP FAILED: ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
-    // ---------- UI ----------
+    // ---------- view helpers ----------
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun buildUi() {
-        root = LinearLayout(this).apply {
+    private fun newScreen(): LinearLayout {
+        val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(20), dp(16), dp(28))
         }
-        val scroll = ScrollView(this).apply { addView(root) }
-
-        val title = TextView(this).apply {
-            text = "Private Diary"
-            textSize = 22f
-            gravity = Gravity.START
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(BG)
+            isFillViewport = true
+            addView(col)
         }
-        root.addView(title)
+        setContentView(scroll)
+        return col
+    }
 
-        status = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.DKGRAY)
-            setPadding(0, dp(6), 0, dp(10))
+    private fun label(t: String, size: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            text = t
+            textSize = size
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
         }
-        root.addView(status)
 
-        passphrase = EditText(this).apply {
-            hint = "Passphrase"
+    private fun passwordField(hintText: String): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setHintTextColor(DIM)
+            setTextColor(TEXT)
+            textSize = 16f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine(true)
         }
-        root.addView(passphrase)
 
-        passphrase2 = EditText(this).apply {
-            hint = "Repeat passphrase"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-            visibility = View.GONE
-        }
-        root.addView(passphrase2)
-
-        unlockButton = Button(this).apply {
-            text = "Unlock"
-            setOnClickListener { onUnlockClicked() }
-        }
-        root.addView(unlockButton)
-
-        diary = EditText(this).apply {
-            hint = "Write here"
+    private fun multilineField(hintText: String, lines: Int): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setHintTextColor(DIM)
+            setTextColor(TEXT)
+            textSize = 16f
             gravity = Gravity.TOP or Gravity.START
-            minLines = 12
+            minLines = lines
             inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            visibility = View.GONE
-            addTextChangedListener(object : android.text.TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(s: android.text.Editable?) = scheduleSave()
-            })
         }
-        root.addView(diary)
 
-        lockButton = Button(this).apply {
-            text = "Lock"
-            visibility = View.GONE
-            setOnClickListener { lock() }
+    private fun action(text: String, accent: Boolean = false, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 15f
+            setTextColor(if (accent) BG else TEXT)
+            if (accent) setBackgroundColor(ACCENT)
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
         }
-        root.addView(lockButton)
 
-        setContentView(scroll)
+    private fun smallButton(text: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(TEXT)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(10), 0, dp(10), 0)
+            setOnClickListener { onClick() }
+        }
+
+    private fun divider() {
+        // spacer used between cards is handled by layout margins
     }
 
-    private fun refreshLockState() {
-        if (file.exists()) {
-            status.text = "Locked. ${file.length()} bytes on disk."
-            unlockButton.text = "Unlock"
-            passphrase2.visibility = View.GONE
-        } else {
-            status.text = "No diary yet. Choose a passphrase (type it twice)."
-            unlockButton.text = "Create diary"
-            passphrase2.visibility = View.VISIBLE
-        }
-        diary.visibility = View.GONE
-        lockButton.visibility = View.GONE
-        unlocked = false
-        key = null
+    private fun stamp(e: Entry): String {
+        val created = fmt(e.created)
+        return if (e.updated > e.created + 1000) "Created $created · edited ${fmt(e.updated)}" else created
     }
+
+    private fun fmt(ms: Long): String = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.US).format(Date(ms))
 
     private fun showFullScreenError(message: String) {
         val tv = TextView(this).apply {
             text = message
             textSize = 16f
-            setTextColor(Color.RED)
+            setTextColor(DANGER)
             setPadding(dp(16), dp(48), dp(16), dp(16))
         }
         setContentView(tv)
     }
 
-    // ---------- unlock / create ----------
+    // ---------- gate ----------
 
-    private fun onUnlockClicked() {
+    private fun showGate() {
+        current = null
+        val col = newScreen()
+        col.addView(label(APP_NAME, 26f, TEXT, bold = true))
+        col.addView(label("Encrypted on this device only. Nothing leaves the phone.", 12f, DIM))
+
+        status = label(
+            if (file.exists()) "Locked. ${entries.size} entries in ${file.length()} bytes."
+            else "No diary yet. Choose a passphrase and type it twice.",
+            13f, DIM
+        ).apply { setPadding(0, dp(10), 0, dp(6)) }
+        col.addView(status!!)
+
+        passphrase = passwordField("Passphrase")
+        col.addView(passphrase)
+        passphrase2 = passwordField("Repeat passphrase").apply {
+            visibility = if (file.exists()) View.GONE else View.VISIBLE
+        }
+        col.addView(passphrase2)
+
+        gateButton = action(if (file.exists()) "Unlock" else "Create diary", accent = true) { onGateClicked() }
+        col.addView(gateButton)
+    }
+
+    private fun onGateClicked() {
         val pass = passphrase.text.toString()
         if (pass.isEmpty()) {
             toast("passphrase required")
@@ -179,24 +224,28 @@ class MainActivity : Activity() {
                 createNew(pass)
             }
         } catch (t: Throwable) {
-            failClosed("unlock failed: ${t.javaClass.simpleName}: ${t.message}")
+            status?.setTextColor(DANGER)
+            status?.text = "unlock failed: ${t.javaClass.simpleName}: ${t.message}"
         }
     }
 
     private fun createNew(pass: String) {
         val newSalt = ByteArray(SALT_LEN).also { rand.nextBytes(it) }
         val derived = deriveKey(pass, newSalt)
-        writeCiphertext(derived, newSalt, "")
         key = derived
         salt = newSalt
-        enterUnlocked()
+        entries.clear()
+        persist(quiet = true)
+        scheduleSave()
+        unlocked = true
+        passphrase.setText("")
+        passphrase2.setText("")
+        showList()
     }
 
     private fun unlockExisting(pass: String) {
         val bytes = file.readBytes()
-        if (bytes.size < MAGIC.size + SALT_LEN + IV_LEN + 16) {
-            throw IllegalStateException("file too short (${bytes.size} bytes)")
-        }
+        if (bytes.size < MAGIC.size + SALT_LEN + IV_LEN) throw IllegalStateException("file too short")
         if (!bytes.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) {
             throw IllegalStateException("not a diary file (bad magic)")
         }
