@@ -260,43 +260,202 @@ class MainActivity : Activity() {
         }
         key = derived
         salt = fileSalt
-        diary.setText(plain)
-        enterUnlocked()
-    }
-
-    private fun enterUnlocked() {
+        parse(plain)
         unlocked = true
         passphrase.setText("")
         passphrase2.setText("")
-        passphrase.visibility = View.GONE
-        passphrase2.visibility = View.GONE
-        unlockButton.visibility = View.GONE
-        diary.visibility = View.VISIBLE
-        lockButton.visibility = View.VISIBLE
-        status.text = "Unlocked. ${file.length()} bytes on disk. Autosave is on."
+        showList()
     }
 
     private fun showCouldNotOpen(t: Throwable) {
-        status.setTextColor(Color.RED)
-        status.text = "could not open diary — ${file.length()} bytes — " +
+        status?.setTextColor(DANGER)
+        status?.text = "could not open diary - ${file.length()} bytes - " +
             "${t.javaClass.simpleName}: ${t.message}"
-        val copy = Button(this).apply {
-            text = "copy encrypted file"
-            setOnClickListener { copyCiphertext() }
-        }
-        root.addView(copy)
+        val copy = action("copy encrypted file") { copyCiphertext() }
+        (status?.parent as? LinearLayout)?.addView(copy)
     }
 
     private fun copyCiphertext() {
         try {
             val dest = File(cacheDir, "diary.enc")
             file.copyTo(dest, overwrite = true)
-            status.setTextColor(Color.DKGRAY)
-            status.text = "copied ${dest.length()} bytes to ${dest.absolutePath}"
+            status?.setTextColor(DIM)
+            status?.text = "copied ${dest.length()} bytes to ${dest.absolutePath}"
         } catch (t: Throwable) {
-            status.setTextColor(Color.RED)
-            status.text = "copy failed: ${t.javaClass.simpleName}: ${t.message}"
+            status?.setTextColor(DANGER)
+            status?.text = "copy failed: ${t.javaClass.simpleName}: ${t.message}"
         }
+    }
+
+    // ---------- entry list ----------
+
+    private fun showList() {
+        current = null
+        val col = newScreen()
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(label(APP_NAME, 24f, TEXT, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        head.addView(smallButton("Lock") { lock() })
+        col.addView(head)
+
+        status = label(listStatus(), 12f, DIM).apply { setPadding(0, dp(4), 0, dp(2)) }
+        col.addView(status!!)
+
+        col.addView(action("+  New entry", accent = true) { newEntry() })
+
+        if (entries.isEmpty()) {
+            col.addView(label("No entries yet. Tap new entry to write the first one.", 14f, DIM).apply {
+                setPadding(0, dp(18), 0, 0)
+            })
+            return
+        }
+
+        for (e in sorted()) {
+            col.addView(entryCard(e))
+        }
+        divider()
+    }
+
+    private fun listStatus(): String =
+        if (entries.isEmpty()) "0 entries · ${file.length()} bytes on disk"
+        else "${entries.size} ${if (entries.size == 1) "entry" else "entries"} · ${file.length()} bytes on disk"
+
+    private fun sorted(): List<Entry> = entries.sortedByDescending { it.updated }
+
+    private fun entryCard(e: Entry): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(CARD)
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            isClickable = true
+            setOnClickListener { edit(e) }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        box.addView(label(titleOf(e), 17f, TEXT, bold = true))
+        box.addView(label(stamp(e), 11f, DIM))
+        val preview = e.body.replace("\n", " ").trim()
+        if (preview.isNotEmpty()) {
+            box.addView(label(
+                if (preview.length > 120) preview.take(120) + "..." else preview,
+                13f, DIM
+            ).apply { setPadding(0, dp(6), 0, 0) })
+        }
+        val open = Button(this).apply {
+            text = "Open"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(ACCENT)
+            minWidth = 0
+            minimumWidth = 0
+            setOnClickListener { edit(e) }
+        }
+        box.addView(open)
+        return box
+    }
+
+    private fun titleOf(e: Entry): String =
+        if (e.title.isNotBlank()) e.title.trim()
+        else {
+            val first = e.body.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            if (first.isEmpty()) "Untitled" else if (first.length > 48) first.take(48) + "..." else first
+        }
+
+    private fun newEntry() {
+        val now = System.currentTimeMillis()
+        val e = Entry("", "", now, now, UUID.randomUUID().toString())
+        entries.add(e)
+        edit(e)
+    }
+
+    // ---------- editor ----------
+
+    private fun edit(e: Entry) {
+        current = e
+        val col = newScreen()
+
+        col.addView(smallButton("< All entries") { showList() })
+
+        titleField = EditText(this).apply {
+            hint = "Title"
+            setHintTextColor(DIM)
+            setTextColor(TEXT)
+            textSize = 20f
+            setSingleLine(true)
+            setText(e.title)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    e.title = s?.toString().orEmpty()
+                    touch(e)
+                }
+            })
+        }
+        col.addView(titleField)
+
+        headerMeta = label(stamp(e), 11f, DIM).apply { setPadding(0, 0, 0, dp(8)) }
+        col.addView(headerMeta)
+
+        bodyField = multilineField("Write here", 14).apply {
+            setText(e.body)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    e.body = s?.toString().orEmpty()
+                    touch(e)
+                }
+            })
+        }
+        col.addView(bodyField)
+
+        col.addView(action("Save now", accent = true) { persist(quiet = false) })
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        row.addView(smallButton("Delete") { confirmDelete(e) }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(smallButton("All entries") { showList() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(smallButton("Lock") { lock() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        col.addView(row)
+    }
+
+    private fun touch(e: Entry) {
+        e.updated = System.currentTimeMillis()
+        headerMeta?.text = stamp(e)
+        scheduleSave()
+    }
+
+    private fun confirmDelete(e: Entry) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete entry?")
+            .setMessage("\"${titleOf(e)}\" will be removed. This cannot be undone.")
+            .setNegativeButton("Keep", null)
+            .setPositiveButton("Delete") { _, _ ->
+                entries.remove(e)
+                persist(quiet = true)
+                showList()
+                toast("entry deleted")
+            }
+            .show()
     }
 
     // ---------- save / lock ----------
@@ -313,24 +472,21 @@ class MainActivity : Activity() {
     private fun persist(quiet: Boolean): Boolean {
         val k = key ?: return false
         val s = salt ?: return false
-        val text = diary.text.toString()
         return try {
-            writeCiphertext(k, s, text)
+            writeCiphertext(k, s, serialize())
             if (!quiet) toast("saved")
-            status.setTextColor(Color.DKGRAY)
-            status.text = "saved ${text.length} chars, ${file.length()} bytes on disk"
+            status?.setTextColor(DIM)
+            status?.text = listStatus()
             true
         } catch (first: Throwable) {
             try {
-                writeCiphertext(k, s, text)   // one retry, buffer untouched
-                status.text = "saved after retry"
+                writeCiphertext(k, s, serialize())   // one retry, buffer untouched
+                status?.text = "saved after retry"
                 true
             } catch (second: Throwable) {
-                status.setTextColor(Color.RED)
-                status.text = "SAVE FAILED - do not close — " +
+                status?.setTextColor(DANGER)
+                status?.text = "SAVE FAILED - do not close - " +
                     "${second.javaClass.simpleName}: ${second.message}"
-                lockButton.text = "Retry save"
-                lockButton.setOnClickListener { persist(quiet = false) }
                 false
             }
         }
@@ -344,12 +500,21 @@ class MainActivity : Activity() {
         saveRunnable?.let { main.removeCallbacks(it) }
         key?.let { Arrays.fill(it, 0) }
         key = null
-        diary.setText("")
-        passphrase.visibility = View.VISIBLE
-        lockButton.text = "Lock"
-        lockButton.setOnClickListener { lock() }
-        refreshLockState()
-        status.setTextColor(Color.DKGRAY)
+        unlocked = false
+        current = null
+        entries.clear()
+        showGate()
+    }
+
+    override fun onBackPressed() {
+        if (unlocked && current != null) {
+            showList()
+        } else if (unlocked) {
+            lock()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
     }
 
     override fun onPause() {
@@ -360,6 +525,55 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         if (unlocked) persist(quiet = true)
+    }
+
+    // ---------- storage format ----------
+
+    private fun serialize(): String {
+        val arr = JSONArray()
+        for (e in entries) {
+            arr.put(JSONObject().apply {
+                put("id", e.id)
+                put("title", e.title)
+                put("body", e.body)
+                put("created", e.created)
+                put("updated", e.updated)
+            })
+        }
+        return JSONObject().apply {
+            put("v", 2)
+            put("entries", arr)
+        }.toString()
+    }
+
+    private fun parse(plain: String) {
+        entries.clear()
+        try {
+            val o = JSONObject(plain)
+            if (o.optInt("v", 0) >= 2) {
+                val arr = o.optJSONArray("entries") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val jo = arr.getJSONObject(i)
+                    val created = jo.optLong("created", file.lastModified())
+                    entries.add(
+                        Entry(
+                            jo.optString("title", ""),
+                            jo.optString("body", ""),
+                            created,
+                            jo.optLong("updated", created),
+                            jo.optString("id", UUID.randomUUID().toString())
+                        )
+                    )
+                }
+                return
+            }
+        } catch (ignored: Throwable) {
+            // not JSON: a file from the single-blob version
+        }
+        if (plain.isNotBlank()) {
+            val legacy = file.lastModified()
+            entries.add(Entry("Diary", plain, legacy, legacy, UUID.randomUUID().toString()))
+        }
     }
 
     // ---------- crypto ----------
@@ -405,16 +619,19 @@ class MainActivity : Activity() {
         return String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
-    private fun failClosed(message: String) {
-        status.setTextColor(Color.RED)
-        status.text = message
-    }
-
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
     companion object {
+        private const val APP_NAME = "Systems"
+        private val BG = 0xFF101014.toInt()
+        private val CARD = 0xFF1C1C22.toInt()
+        private val TEXT = 0xFFEDEDF2.toInt()
+        private val DIM = 0xFF9A9AA6.toInt()
+        private val ACCENT = 0xFF7EB0FF.toInt()
+        private val DANGER = 0xFFFF7A7A.toInt()
+
         private val MAGIC = "PDIARY1".toByteArray(Charsets.US_ASCII)
         private const val SALT_LEN = 16
         private const val IV_LEN = 12
@@ -423,6 +640,5 @@ class MainActivity : Activity() {
         private const val ARGON_M_COST = 65536   // 64 MiB
         private const val ARGON_PARALLELISM = 2
         private const val AUTOSAVE_MS = 700L
-        private val argon = Argon2Kt()
     }
 }
